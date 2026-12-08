@@ -1,0 +1,8 @@
+# Normalize line endings of text files in the repository.
+* text=auto
+
+# Shell scripts and the Makefile must keep LF line endings even when checked out on Windows.
+# With CRLF endings, bash fails with errors such as "$'\r': command not found", and make passes
+# a stray carriage return to the commands it runs.
+*.sh text eol=lf
+Makefile text eol=lf

@@ -1,0 +1,46 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build and test on Debian
+    runs-on: debian
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out the project
+        uses: builtin:checkout
+
+      - name: Build Guitar
+        run: xbuild gtest-gbar/src/Guitar.sln
+
+      - name: Build the C++ GoogleTest project
+        run: |
+          set -e
+          cmake -S C++GTestProject -B C++GTestProject/build-linux-clang \
+            -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DTOOLKIT_BUILD_TESTS=ON
+          cmake --build C++GTestProject/build-linux-clang --parallel 2
+
+      - name: Run the C++ tests
+        run: ctest --test-dir C++GTestProject/build-linux-clang --output-on-failure --no-tests=error
+
+      - name: Check Guitar repeat and fail-fast controls when the feature tests are present
+        run: |
+          set -e
+          smoke_test=.gitea/tests/GuitarOptionsSmokeTest.cs
+          if [ ! -f "$smoke_test" ]; then
+            echo "No Guitar options tests on this branch. The baseline build and CTest checks ran."
+            exit 0
+          fi
+
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          mcs -r:System.Windows.Forms -out:"$work/GuitarOptionsSmokeTest.exe" "$smoke_test"
+          xvfb-run -a mono "$work/GuitarOptionsSmokeTest.exe" \
+            gtest-gbar/src/bin/Release/Guitar.exe

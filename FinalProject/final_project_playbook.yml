@@ -1,0 +1,731 @@
+---
+- name: Set up Final Project Gitea, Runner, and Guitar
+  hosts: webservers
+  gather_facts: true
+
+  vars:
+    architecture: "{{ {'aarch64': 'arm64', 'x86_64': 'amd64'}[ansible_facts['architecture']] }}"
+    gitea_version: "28.4.0"
+    runner_version: "5.2.0"
+    gitea_download: "https://dl.gitea.com/gitea/{{ gitea_version }}/gitea-{{ gitea_version }}-linux-{{ architecture }}"
+    runner_download: "https://dl.gitea.com/gitea-runner/{{ runner_version }}/gitea-runner-{{ runner_version }}-linux-{{ architecture }}"
+    gitea_binary: /usr/local/bin/gitea-final
+    gitea_config: /etc/gitea-final/app.ini
+    gitea_work: /var/lib/gitea-final
+    runner_binary: /usr/local/bin/gitea-final-runner
+    runner_config: /etc/gitea-final-runner/config.yaml
+    runner_home: /var/lib/gitea-final-runner
+    gitea_port: 3001
+    gitea_url: "http://127.0.0.1:{{ gitea_port }}"
+    gitea_repo_url: "{{ gitea_url }}/{{ gitea_user }}/gtest-gbar"
+    finalproject_repo_url: "{{ gitea_url }}/{{ gitea_user }}/FinalProject"
+    finalproject_api_url: "{{ gitea_url }}/api/v1/repos/{{ gitea_user }}/FinalProject"
+    gitea_credential_helper: >-
+      credential.helper=!f() { if [ "$1" = get ]; then
+      printf 'username=%s\npassword=%s\n' "$GITEA_GIT_USER" "$GITEA_GIT_PASSWORD";
+      fi; }; f
+    project_dir: "{{ playbook_dir }}/gtest-gbar"
+    toolkit_dir: "{{ playbook_dir }}/C++GTestProject"
+    toolkit_build_dir: "{{ toolkit_dir }}/build-linux-clang"
+
+  vars_prompt:
+    - name: gitea_user
+      prompt: "Username for Final Project Gitea"
+      default: keily
+      private: false
+    - name: gitea_email
+      prompt: "Email for your Final Project Gitea account (required)"
+      private: false
+    - name: gitea_password
+      prompt: "Password for your Final Project Gitea account"
+      private: true
+      confirm: true
+
+  tasks:
+    - name: Check the Gitea username
+      ansible.builtin.assert:
+        that: gitea_user is match('^[a-z0-9][a-z0-9_-]*$')
+        fail_msg: Enter a lowercase username such as keily.
+
+    - name: Check the Gitea email
+      ansible.builtin.assert:
+        that: (gitea_email | default('') | trim) is match('^[^\s@]+@[^\s@]+\.[^\s@]+$')
+        fail_msg: Enter a complete email address for the Final Project Gitea account.
+
+    - name: Check the Gitea password length without logging it
+      ansible.builtin.fail:
+        msg: Enter a Gitea password with at least eight characters.
+      when: (gitea_password | default('') | length) < 8
+
+    - name: Set up the native Gitea server and runner
+      become: true
+      block:
+        - name: Install Git and SQLite
+          ansible.builtin.apt:
+            name: [git, sqlite3, ca-certificates]
+            state: present
+            update_cache: true
+            cache_valid_time: 3600
+
+        - name: Create dedicated service groups
+          ansible.builtin.group:
+            name: "{{ item }}"
+            system: true
+          loop: [gitea-final, gitea-final-runner]
+
+        - name: Create dedicated service accounts
+          ansible.builtin.user:
+            name: "{{ item }}"
+            group: "{{ item }}"
+            system: true
+            home: "/var/lib/{{ item }}"
+            create_home: true
+            shell: /usr/sbin/nologin
+            password_lock: true
+          loop: [gitea-final, gitea-final-runner]
+
+        - name: Download the Gitea binary
+          ansible.builtin.get_url:
+            url: "{{ gitea_download }}"
+            checksum: "sha256:{{ gitea_download }}.sha256"
+            dest: "{{ gitea_binary }}"
+            owner: root
+            group: root
+            mode: "0755"
+          register: gitea_download_result
+
+        - name: Create the Gitea working folders
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            owner: gitea-final
+            group: gitea-final
+            mode: "0750"
+          loop:
+            - "{{ gitea_work }}"
+            - "{{ gitea_work }}/custom"
+            - "{{ gitea_work }}/data"
+            - "{{ gitea_work }}/log"
+
+        - name: Create the Gitea configuration folder
+          ansible.builtin.file:
+            path: /etc/gitea-final
+            state: directory
+            owner: root
+            group: gitea-final
+            mode: "0750"
+
+        - name: Create the Runner configuration folder
+          ansible.builtin.file:
+            path: /etc/gitea-final-runner
+            state: directory
+            owner: root
+            group: gitea-final-runner
+            mode: "0750"
+
+        - name: Check for an existing Gitea configuration
+          ansible.builtin.stat:
+            path: "{{ gitea_config }}"
+          register: final_gitea_config
+
+        - name: Generate secrets and write the initial Gitea configuration
+          when: not final_gitea_config.stat.exists
+          no_log: true
+          block:
+            - name: Generate the Gitea secret key
+              ansible.builtin.command:
+                argv: ["{{ gitea_binary }}", generate, secret, SECRET_KEY]
+              register: gitea_secret
+              changed_when: false
+
+            - name: Generate the Gitea internal token
+              ansible.builtin.command:
+                argv: ["{{ gitea_binary }}", generate, secret, INTERNAL_TOKEN]
+              register: gitea_token
+              changed_when: false
+
+            - name: Generate the OAuth2 signing secret
+              ansible.builtin.command:
+                argv: ["{{ gitea_binary }}", generate, secret, JWT_SECRET]
+              register: gitea_oauth
+              changed_when: false
+
+            - name: Write Gitea app.ini
+              ansible.builtin.copy:
+                dest: "{{ gitea_config }}"
+                owner: root
+                group: gitea-final
+                mode: "0640"
+                force: false
+                content: |
+                  APP_NAME = Final Project Gitea
+                  RUN_USER = gitea-final
+                  RUN_MODE = prod
+                  WORK_PATH = {{ gitea_work }}
+
+                  [database]
+                  DB_TYPE = sqlite3
+                  PATH = {{ gitea_work }}/data/gitea.db
+
+                  [repository]
+                  ROOT = {{ gitea_work }}/data/gitea-repositories
+
+                  [server]
+                  HTTP_ADDR = 127.0.0.1
+                  HTTP_PORT = {{ gitea_port }}
+                  ROOT_URL = {{ gitea_url }}/
+                  LOCAL_ROOT_URL = {{ gitea_url }}/
+                  APP_DATA_PATH = {{ gitea_work }}/data
+                  DISABLE_SSH = true
+
+                  [security]
+                  INSTALL_LOCK = true
+                  SECRET_KEY = {{ gitea_secret.stdout }}
+                  INTERNAL_TOKEN = {{ gitea_token.stdout }}
+
+                  [oauth2]
+                  JWT_SIGNING_ALGORITHM = HS256
+                  JWT_SECRET = {{ gitea_oauth.stdout }}
+
+                  [service]
+                  DISABLE_REGISTRATION = true
+
+                  [log]
+                  MODE = console
+                  LEVEL = info
+                  ROOT_PATH = {{ gitea_work }}/log
+
+                  [actions]
+                  ENABLED = true
+
+        - name: Write the Final Project Gitea service
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/gitea-final.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Final Project Gitea
+              After=network.target
+
+              [Service]
+              Type=simple
+              User=gitea-final
+              Group=gitea-final
+              WorkingDirectory={{ gitea_work }}
+              Environment=HOME={{ gitea_work }}
+              ExecStart={{ gitea_binary }} --work-path {{ gitea_work }} --config {{ gitea_config }} web
+              Restart=on-failure
+              RestartSec=5
+
+              [Install]
+              WantedBy=multi-user.target
+          register: gitea_unit
+
+        - name: Enable and start Final Project Gitea
+          ansible.builtin.systemd_service:
+            name: gitea-final
+            daemon_reload: true
+            enabled: true
+            state: "{{ 'restarted' if (gitea_download_result.changed or gitea_unit.changed) else 'started' }}"
+
+        - name: Wait for the Final Project Gitea API
+          ansible.builtin.uri:
+            url: "{{ gitea_url }}/api/v1/version"
+            use_proxy: false
+            follow_redirects: none
+            status_code: 200
+          register: gitea_status
+          until: gitea_status.status == 200
+          retries: 30
+          delay: 2
+
+        - name: Look up the Final Project Gitea account
+          ansible.builtin.uri:
+            url: "{{ gitea_url }}/api/v1/users/{{ gitea_user }}"
+            use_proxy: false
+            follow_redirects: none
+            status_code: [200, 404]
+          register: gitea_account
+
+        - name: Create the Final Project Gitea administrator account
+          when: gitea_account.status == 404
+          no_log: true
+          ansible.builtin.command:
+            argv:
+              - runuser
+              - -u
+              - gitea-final
+              - --
+              - sh
+              - -c
+              - >-
+                IFS= read -r password &&
+                exec "$1" --work-path "$2" --config "$3" admin user create
+                --admin --username "$4" --email "$5" --password "$password"
+                --must-change-password=false
+              - sh
+              - "{{ gitea_binary }}"
+              - "{{ gitea_work }}"
+              - "{{ gitea_config }}"
+              - "{{ gitea_user }}"
+              - "{{ gitea_email | trim }}"
+            chdir: "{{ gitea_work }}"
+            stdin: "{{ gitea_password }}"
+            expand_argument_vars: false
+
+        - name: Download the Gitea Runner binary
+          ansible.builtin.get_url:
+            url: "{{ runner_download }}"
+            checksum: "sha256:{{ runner_download }}.sha256"
+            dest: "{{ runner_binary }}"
+            owner: root
+            group: root
+            mode: "0755"
+          register: runner_download_result
+
+        - name: Write the Final Project Runner configuration
+          ansible.builtin.copy:
+            dest: "{{ runner_config }}"
+            owner: root
+            group: gitea-final-runner
+            mode: "0640"
+            content: |
+              log:
+                level: info
+              runner:
+                file: {{ runner_home }}/.runner
+                capacity: 1
+                labels:
+                  - "debian:host"
+              cache:
+                enabled: false
+          register: runner_config_result
+
+        - name: Check whether the Final Project Runner is registered
+          ansible.builtin.stat:
+            path: "{{ runner_home }}/.runner"
+          register: runner_registration
+
+        - name: Obtain the Final Project Runner registration token
+          when: not runner_registration.stat.exists
+          no_log: true
+          ansible.builtin.command:
+            argv:
+              - runuser
+              - -u
+              - gitea-final
+              - --
+              - "{{ gitea_binary }}"
+              - --work-path
+              - "{{ gitea_work }}"
+              - --config
+              - "{{ gitea_config }}"
+              - actions
+              - generate-runner-token
+          register: runner_token
+          changed_when: false
+
+        - name: Register the Final Project Runner
+          when: not runner_registration.stat.exists
+          no_log: true
+          ansible.builtin.command:
+            argv:
+              - runuser
+              - -u
+              - gitea-final-runner
+              - --
+              - "{{ runner_binary }}"
+              - --config
+              - "{{ runner_config }}"
+              - register
+              - --no-interactive
+              - --instance
+              - "{{ gitea_url }}/"
+              - --name
+              - finalproject-runner
+              - --labels
+              - debian:host
+            chdir: "{{ runner_home }}"
+            creates: "{{ runner_home }}/.runner"
+          environment:
+            GITEA_RUNNER_REGISTRATION_TOKEN: "{{ runner_token.stdout_lines[-1] | trim }}"
+
+        - name: Protect the Runner registration file
+          ansible.builtin.file:
+            path: "{{ runner_home }}/.runner"
+            owner: gitea-final-runner
+            group: gitea-final-runner
+            mode: "0600"
+
+        - name: Write the Final Project Runner service
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/gitea-final-runner.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Final Project Gitea Actions Runner
+              After=network-online.target gitea-final.service
+              Wants=network-online.target gitea-final.service
+
+              [Service]
+              Type=simple
+              User=gitea-final-runner
+              Group=gitea-final-runner
+              WorkingDirectory={{ runner_home }}
+              Environment=HOME={{ runner_home }}
+              ExecStart={{ runner_binary }} daemon --config {{ runner_config }}
+              Restart=on-failure
+              RestartSec=5
+
+              [Install]
+              WantedBy=multi-user.target
+          register: runner_unit
+
+        - name: Enable and start the Final Project Runner
+          ansible.builtin.systemd_service:
+            name: gitea-final-runner
+            daemon_reload: true
+            enabled: true
+            state: "{{ 'restarted' if (runner_download_result.changed or runner_config_result.changed or runner_unit.changed) else 'started' }}"
+
+    - name: Install Guitar, C++ build, and headless test dependencies
+      become: true
+      ansible.builtin.apt:
+        name: [mono-devel, libgdiplus, build-essential, clang, cmake, unzip, zip, xvfb, xauth]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Check whether Guitar source is already available
+      ansible.builtin.stat:
+        path: "{{ project_dir }}/src/Guitar.sln"
+      register: guitar_source
+
+    - name: Ensure the upstream Guitar checkout exists
+      when: not guitar_source.stat.exists
+      ansible.builtin.git:
+        repo: https://github.com/ospector/gtest-gbar.git
+        dest: "{{ project_dir }}"
+        version: master
+        update: false
+
+    - name: Check whether Guitar is a standalone Git checkout
+      ansible.builtin.stat:
+        path: "{{ project_dir }}/.git"
+      register: guitar_git
+
+    - name: Build the Guitar application
+      ansible.builtin.command:
+        argv:
+          - xbuild
+          - src/Guitar.sln
+        chdir: "{{ project_dir }}"
+
+    - name: Check for an existing C++ GoogleTest source tree
+      ansible.builtin.stat:
+        path: "{{ toolkit_dir }}/CMakeLists.txt"
+      register: toolkit_source
+
+    - name: Unpack the C++ GoogleTest source
+      when: not toolkit_source.stat.exists
+      vars:
+        toolkit_archive: >-
+          {{ lookup('ansible.builtin.first_found',
+             [playbook_dir ~ '/C++GTestProject-source.zip',
+              playbook_dir ~ '/C++GTestProject.zip']) }}
+        toolkit_archive_is_flat: "{{ 'CMakeLists.txt' in toolkit_archive_entries.stdout_lines }}"
+      block:
+        - name: Read the ZIP file layout
+          ansible.builtin.command:
+            argv: [unzip, -Z1, "{{ toolkit_archive }}"]
+          register: toolkit_archive_entries
+          changed_when: false
+
+        - name: Verify the ZIP contains the C++ project
+          ansible.builtin.assert:
+            that: toolkit_archive_is_flat or 'C++GTestProject/CMakeLists.txt' in toolkit_archive_entries.stdout_lines
+            fail_msg: The ZIP must contain CMakeLists.txt at its root or inside C++GTestProject.
+
+        - name: Create the C++ project directory for a flat ZIP
+          when: toolkit_archive_is_flat
+          ansible.builtin.file:
+            path: "{{ toolkit_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Extract the C++ source files
+          ansible.builtin.unarchive:
+            src: "{{ toolkit_archive }}"
+            dest: "{{ toolkit_dir if toolkit_archive_is_flat else playbook_dir }}"
+            exclude: ["build/*", "C++GTestProject/build/*"]
+
+    - name: Configure the C++ GoogleTest project for Debian
+      ansible.builtin.command:
+        argv:
+          - cmake
+          - -S
+          - "{{ toolkit_dir }}"
+          - -B
+          - "{{ toolkit_build_dir }}"
+          - -DCMAKE_CXX_COMPILER=/usr/bin/clang++
+          - -DCMAKE_BUILD_TYPE=Debug
+          - -DTOOLKIT_BUILD_TESTS=ON
+
+    - name: Build the C++ GoogleTest executable
+      ansible.builtin.command:
+        argv:
+          - cmake
+          - --build
+          - "{{ toolkit_build_dir }}"
+          - --parallel
+          - "2"
+
+    - name: Run the C++ GoogleTest suite
+      ansible.builtin.command:
+        argv:
+          - ctest
+          - --test-dir
+          - "{{ toolkit_build_dir }}"
+          - --output-on-failure
+          - --no-tests=error
+      register: toolkit_tests
+      changed_when: false
+
+    - name: Show the C++ test result and executable for Guitar
+      ansible.builtin.debug:
+        msg:
+          - "{{ toolkit_tests.stdout_lines | select('search', 'tests passed|Total Test time') | list | join(' ') }}"
+          - "In Guitar, select {{ toolkit_build_dir }}/bin/Debug/toolkit_tests as the Google Test executable."
+
+    - name: Configure the upstream Guitar mirror for a Git checkout
+      when: guitar_git.stat.exists
+      block:
+        - name: Find the writable Gitea repository
+          no_log: true
+          ansible.builtin.uri:
+            url: "{{ gitea_url }}/api/v1/repos/{{ gitea_user }}/gtest-gbar"
+            url_username: "{{ gitea_user }}"
+            url_password: "{{ gitea_password }}"
+            force_basic_auth: true
+            use_proxy: false
+            follow_redirects: none
+            status_code: [200, 404]
+          register: gitea_repo
+
+        - name: Create a private Gitea repository
+          when: gitea_repo.status == 404
+          no_log: true
+          ansible.builtin.uri:
+            url: "{{ gitea_url }}/api/v1/user/repos"
+            method: POST
+            url_username: "{{ gitea_user }}"
+            url_password: "{{ gitea_password }}"
+            force_basic_auth: true
+            use_proxy: false
+            follow_redirects: none
+            body_format: json
+            body:
+              name: gtest-gbar
+              private: true
+              auto_init: false
+              default_branch: master
+            status_code: 201
+          changed_when: true
+
+        - name: Seed an empty Gitea repository from the upstream master branch
+          when: gitea_repo.status == 404 or gitea_repo.json.empty
+          no_log: true
+          ansible.builtin.command:
+            argv:
+              - git
+              - -c
+              - credential.helper=
+              - -c
+              - "{{ gitea_credential_helper }}"
+              - -c
+              - http.followRedirects=false
+              - push
+              - "{{ gitea_repo_url }}.git"
+              - refs/remotes/origin/master:refs/heads/master
+            chdir: "{{ project_dir }}"
+            expand_argument_vars: false
+          environment:
+            GITEA_GIT_USER: "{{ gitea_user }}"
+            GITEA_GIT_PASSWORD: "{{ gitea_password }}"
+            GIT_TERMINAL_PROMPT: "0"
+
+        - name: Check for an existing final-gitea Git remote
+          ansible.builtin.command:
+            argv: [git, remote, get-url, --push, final-gitea]
+            chdir: "{{ project_dir }}"
+          register: gitea_remote
+          changed_when: false
+          failed_when: gitea_remote.rc not in [0, 2]
+
+        - name: Confirm any existing final-gitea remote points to this repository
+          when: gitea_remote.rc == 0
+          ansible.builtin.assert:
+            that: gitea_remote.stdout == gitea_repo_url ~ '.git'
+            fail_msg: The existing final-gitea remote points elsewhere. Check git remote -v.
+
+        - name: Add the final-gitea Git remote
+          when: gitea_remote.rc == 2
+          ansible.builtin.command:
+            argv: [git, remote, add, final-gitea, "{{ gitea_repo_url }}.git"]
+            chdir: "{{ project_dir }}"
+
+    - name: Find the FinalProject Gitea repository
+      no_log: true
+      ansible.builtin.uri:
+        url: "{{ finalproject_api_url }}"
+        url_username: "{{ gitea_user }}"
+        url_password: "{{ gitea_password }}"
+        force_basic_auth: true
+        use_proxy: false
+        follow_redirects: none
+        status_code: [200, 404]
+      register: finalproject_repo
+
+    - name: Create the private FinalProject Gitea repository
+      when: finalproject_repo.status == 404
+      no_log: true
+      ansible.builtin.uri:
+        url: "{{ gitea_url }}/api/v1/user/repos"
+        method: POST
+        url_username: "{{ gitea_user }}"
+        url_password: "{{ gitea_password }}"
+        force_basic_auth: true
+        use_proxy: false
+        follow_redirects: none
+        body_format: json
+        body:
+          name: FinalProject
+          private: true
+          auto_init: false
+          default_branch: master
+        status_code: 201
+      changed_when: true
+
+    - name: Publish the baseline to an empty FinalProject repository
+      when: finalproject_repo.status == 404 or finalproject_repo.json.empty
+      block:
+        - name: Create a temporary directory for the baseline commit
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: finalproject-
+          register: finalproject_stage
+
+        - name: Copy the playbook and inventory into the baseline
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/{{ item }}"
+            dest: "{{ finalproject_stage.path }}/{{ item }}"
+            mode: "0644"
+          loop:
+            - final_project_playbook.yml
+            - finalproject.ini
+
+        - name: Create source directories for the baseline
+          ansible.builtin.file:
+            path: "{{ finalproject_stage.path }}/{{ item }}"
+            state: directory
+            mode: "0755"
+          loop: [gtest-gbar, C++GTestProject]
+
+        - name: Export the committed Guitar baseline
+          when: guitar_git.stat.exists
+          ansible.builtin.shell: |
+            set -o pipefail
+            git -C {{ project_dir | quote }} archive refs/remotes/origin/master |
+              tar -xf - -C {{ (finalproject_stage.path ~ '/gtest-gbar') | quote }}
+          args:
+            executable: /bin/bash
+
+        - name: Copy Guitar source from an existing FinalProject checkout
+          when: not guitar_git.stat.exists
+          ansible.builtin.shell: |
+            set -o pipefail
+            tar --exclude='./src/bin' --exclude='./src/obj' -C {{ project_dir | quote }} -cf - . |
+              tar -xf - -C {{ (finalproject_stage.path ~ '/gtest-gbar') | quote }}
+          args:
+            executable: /bin/bash
+
+        - name: Copy C++ source files without build output
+          ansible.builtin.shell: |
+            set -o pipefail
+            tar --exclude='./build' --exclude='./build-*' --exclude='./.git' \
+              --exclude='./.cache' --exclude='./out' -C {{ toolkit_dir | quote }} -cf - . |
+              tar -xf - -C {{ (finalproject_stage.path ~ '/C++GTestProject') | quote }}
+          args:
+            executable: /bin/bash
+
+        - name: Create a clean C++ source ZIP for the repository
+          ansible.builtin.command:
+            argv: [zip, -qr, C++GTestProject-source.zip, C++GTestProject]
+            chdir: "{{ finalproject_stage.path }}"
+
+        - name: Initialize the baseline on master
+          ansible.builtin.command:
+            argv: [git, init, -b, master]
+            chdir: "{{ finalproject_stage.path }}"
+
+        - name: Stage the FinalProject files
+          ansible.builtin.command:
+            argv:
+              - git
+              - add
+              - --
+              - final_project_playbook.yml
+              - finalproject.ini
+              - gtest-gbar
+              - C++GTestProject
+              - C++GTestProject-source.zip
+            chdir: "{{ finalproject_stage.path }}"
+
+        - name: Commit the FinalProject baseline
+          ansible.builtin.command:
+            argv:
+              - git
+              - -c
+              - "user.name={{ gitea_user }}"
+              - -c
+              - "user.email={{ gitea_email | trim }}"
+              - commit
+              - -m
+              - Add working FinalProject baseline
+            chdir: "{{ finalproject_stage.path }}"
+
+        - name: Push master to the FinalProject Gitea repository
+          no_log: true
+          ansible.builtin.command:
+            argv:
+              - git
+              - -c
+              - credential.helper=
+              - -c
+              - "{{ gitea_credential_helper }}"
+              - -c
+              - http.followRedirects=false
+              - push
+              - "{{ finalproject_repo_url }}.git"
+              - HEAD:refs/heads/master
+            chdir: "{{ finalproject_stage.path }}"
+            expand_argument_vars: false
+          environment:
+            GITEA_GIT_USER: "{{ gitea_user }}"
+            GITEA_GIT_PASSWORD: "{{ gitea_password }}"
+            GIT_TERMINAL_PROMPT: "0"
+
+      always:
+        - name: Remove the temporary baseline directory
+          when: finalproject_stage.path is defined
+          ansible.builtin.file:
+            path: "{{ finalproject_stage.path }}"
+            state: absent
+
+    - name: Show the FinalProject repository
+      ansible.builtin.debug:
+        msg: "Open {{ finalproject_repo_url }} in the Debian browser."
