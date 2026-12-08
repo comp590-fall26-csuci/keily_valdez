@@ -1,0 +1,50 @@
+# Builds the project and runs its unit tests on Debian, for every push and pull request.
+#
+# Each job runs in a Debian container, so the runner only has to be able to start Docker
+# containers. The image is the official Node.js image for Debian because actions/checkout needs
+# Node.js. `runs-on` only selects the runner: change it to a label your Gitea runner provides
+# (`ubuntu-latest` is one of act_runner's default labels). The container image, not the label,
+# decides that the job runs on Debian.
+
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Debian ${{ matrix.debian }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Debian 12 ships CMake 3.25.1, the oldest version the project supports, and Debian 13
+        # ships newer CMake and GCC versions. Testing both keeps the project building on each.
+        debian: [bookworm, trixie]
+    container:
+      image: node:24-${{ matrix.debian }}-slim
+    env:
+      DEBIAN_FRONTEND: noninteractive # keeps apt-get from asking questions
+
+    steps:
+      # ca-certificates lets CMake verify GitHub's HTTPS certificate when it downloads GoogleTest.
+      # git is installed first because actions/checkout uses it to clone the repository.
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ca-certificates git
+
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Build
+        run: make build
+
+      # CI is the right place for the slow tests that local runs skip by default.
+      - name: Run tests
+        env:
+          TOOLKIT_RUN_SLOW_TESTS: "1"
+        run: make test

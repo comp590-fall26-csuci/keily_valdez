@@ -1,0 +1,14 @@
+# Build directories (build.sh uses build/; BUILD_DIR may point to build-<something>/)
+/build/
+/build-*/
+
+# Visual Studio's "Open Folder" CMake output
+/out/
+
+# Editor and tool caches
+.vs/
+.idea/
+.cache/
+
+# Personal CMake presets
+CMakeUserPresets.json
